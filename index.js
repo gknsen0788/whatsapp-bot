@@ -22,7 +22,7 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('⚠️ [CRITICAL] Unhandled Rejection caught by global guard:', reason);
 });
 
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import qrcodeTerminal from 'qrcode-terminal';
 import QRCode from 'qrcode';
 import axios from 'axios';
@@ -98,6 +98,20 @@ let totalProcessedMessages = 0;
 let reconnectAttempts = 0;
 let isReconnecting = false;
 let isConnecting = false;
+let reconnectTimer = null;
+let lastDisconnectInfo = null;
+let activeWaVersion = null;
+
+function scheduleReconnect(delayMs = 2000) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToWhatsApp();
+  }, delayMs);
+}
 
 // Format dates in Turkish locale string
 function formatTrTime(date) {
@@ -135,7 +149,12 @@ function forceReconnect(reason = 'Manual Web Request') {
   
   cleanupCurrentSocket(reason);
 
-  setTimeout(() => {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
     isReconnecting = false;
     connectToWhatsApp();
   }, 1500);
@@ -146,6 +165,8 @@ function resetSession() {
   console.log(`\n⚠️ [SESSION RESET TRIGGERED] Clearing auth_info_baileys at ${new Date().toISOString()}`);
   connectionStatus = 'connecting';
   currentQR = null;
+  reconnectAttempts = 0;
+  lastDisconnectInfo = null;
   
   cleanupCurrentSocket('Session Reset');
 
@@ -158,7 +179,7 @@ function resetSession() {
     console.error('Session clear error:', err.message);
   }
 
-  setTimeout(() => connectToWhatsApp(), 2000);
+  scheduleReconnect(2000);
 }
 
 // Web Server for Dashboard, QR Code, Health, Diagnostics & Reconnect Actions
@@ -248,6 +269,10 @@ http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({
         status: connectionStatus,
+        hasQr: Boolean(currentQR),
+        waVersion: activeWaVersion,
+        reconnectAttempts,
+        lastDisconnectInfo,
         webhookUrl: WEBHOOK_URL,
         lastWebhookStatus,
         connectedAt: formatTrTime(connectedAt),
@@ -710,6 +735,14 @@ http.createServer(async (req, res) => {
       }
 
       // C) If Reconnecting / Initializing
+      const disconnectBadge = lastDisconnectInfo
+        ? `<div style="margin-top: 16px; padding: 10px 12px; border-radius: 10px; background: ${t.boxBg}; border: 1px solid ${t.boxBorder}; font-size: 11px; color: ${t.subText}; text-align: left;">
+             <strong>Son Durum:</strong> <code>${connectionStatus}</code> (Deneme #${reconnectAttempts})<br>
+             <strong>Kopma Kodu:</strong> <code>${lastDisconnectInfo.code ?? 'Bilinmiyor'}</code> ${lastDisconnectInfo.message ? '- ' + lastDisconnectInfo.message : ''}<br>
+             <strong>Saat:</strong> ${lastDisconnectInfo.time}
+           </div>`
+        : '';
+
       return res.end(`
         <!DOCTYPE html>
         <html lang="tr">
@@ -718,20 +751,31 @@ http.createServer(async (req, res) => {
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <title>Bağlantı Hazırlanıyor</title>
           <style>
-            body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 50px 20px; background: ${t.bg}; color: ${t.text}; min-height: 100vh; display: flex; align-items: center; justify-content: center; margin: 0; }
-            .card { background: ${t.cardBg}; padding: 40px; border-radius: 20px; border: 1px solid ${t.cardBorder}; max-width: 420px; width: 100%; box-shadow: 0 10px 30px -5px rgba(0,0,0,0.06); }
+            * { box-sizing: border-box; }
+            body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 30px 20px; background: ${t.bg}; color: ${t.text}; min-height: 100vh; display: flex; align-items: center; justify-content: center; margin: 0; }
+            .card { background: ${t.cardBg}; padding: 36px 28px; border-radius: 20px; border: 1px solid ${t.cardBorder}; max-width: 460px; width: 100%; box-shadow: 0 10px 30px -5px rgba(0,0,0,0.06); }
             .spinner { width: 44px; height: 44px; border: 4px solid ${t.spinnerBorder}; border-top-color: ${t.spinnerTop}; border-radius: 50%; animation: spin 1s linear infinite; margin: 0 auto 20px; }
             @keyframes spin { to { transform: rotate(360deg); } }
             h2 { margin: 0 0 10px; font-size: 18px; color: ${t.spinnerTop}; font-weight: 800; }
-            p { color: ${t.subText}; font-size: 13px; margin: 0; }
+            p { color: ${t.subText}; font-size: 13px; margin: 0; line-height: 1.5; }
+            .actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 20px; }
+            .btn { display: inline-block; padding: 10px 16px; border-radius: 10px; font-size: 12px; font-weight: 700; text-decoration: none; transition: all 0.2s; }
+            .btn-primary { background: ${t.btnPrimaryBg}; color: white; }
+            .btn-primary:hover { background: ${t.btnPrimaryHover}; }
+            .btn-danger { background: ${t.btnDangerBg}; color: ${t.btnDangerText}; border: 1px solid ${t.btnDangerBorder}; }
           </style>
-          <script>setTimeout(() => location.reload(), 3000);</script>
+          <script>setTimeout(() => location.reload(), 5000);</script>
         </head>
         <body>
           <div class="card">
             <div class="spinner"></div>
             <h2>⏳ WhatsApp Bağlantısı Başlatılıyor...</h2>
-            <p>Oturum doğrulanıyor, lütfen bekleyin. Sayfa 3 saniye içinde otomatik yenilenecektir.</p>
+            <p>Oturum doğrulanıyor, lütfen bekleyin. Sayfa 5 saniye içinde otomatik yenilenecektir.</p>
+            ${disconnectBadge}
+            <div class="actions">
+              <a href="/reconnect?theme=${theme}" class="btn btn-primary">🔄 Bağlantıyı Yenile</a>
+              <a href="/reset-session?theme=${theme}" class="btn btn-danger" onclick="return confirm('Eski oturum silinip YENİ KAREKOD üretilecek. Onaylıyor musunuz?');">🔑 Oturumu Sıfırla (Yeni QR)</a>
+            </div>
           </div>
         </body>
         </html>
@@ -787,8 +831,25 @@ async function connectToWhatsApp() {
 
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
+    // Fetch latest WhatsApp Web protocol version so WhatsApp servers don't reject outdated bundled versions (HTTP 405)
+    let waVersion = undefined;
+    try {
+      const latest = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Version fetch timeout')), 8000))
+      ]);
+      if (latest?.version) {
+        waVersion = latest.version;
+        activeWaVersion = waVersion;
+        console.log(`ℹ️ Using WhatsApp Web version: ${waVersion.join('.')} (isLatest: ${latest.isLatest})`);
+      }
+    } catch (verErr) {
+      console.warn('⚠️ Could not fetch latest WA Web version, using bundled default:', verErr.message);
+    }
+
     // Anti-Ban & Safe Connection Configuration with silent logger
     const sock = makeWASocket({
+      ...(waVersion ? { version: waVersion } : {}),
       auth: state,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
@@ -818,35 +879,45 @@ async function connectToWhatsApp() {
 
         if (connection === 'close') {
           connectionStatus = 'close';
-          const statusCode = lastDisconnect?.error?.output?.statusCode;
-          const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+          const statusCode = lastDisconnect?.error?.output?.statusCode ?? lastDisconnect?.error?.statusCode ?? null;
+          const errMessage = lastDisconnect?.error?.message || '';
+          lastDisconnectInfo = {
+            code: statusCode,
+            message: errMessage,
+            time: formatTrTime(new Date())
+          };
+
+          const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 403;
           const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+          const isBadSession = statusCode === DisconnectReason.badSession;
 
-          console.log(`WhatsApp connection closed (Status ${statusCode})...`);
+          console.log(`WhatsApp connection closed (Status ${statusCode}: ${errMessage})...`);
 
-          if (isLoggedOut) {
-            console.log('⚠️ Session logged out. Clearing auth_info_baileys to generate new QR...');
+          if (isLoggedOut || (isBadSession && reconnectAttempts >= 3)) {
+            console.log('⚠️ Session logged out or corrupted. Clearing auth_info_baileys to generate new QR...');
             currentQR = null;
+            reconnectAttempts = 0;
             try {
               fs.rmSync('auth_info_baileys', { recursive: true, force: true });
             } catch (err) {}
-            setTimeout(() => connectToWhatsApp(), 2000);
+            scheduleReconnect(2000);
           } else if (isRestartRequired) {
             console.log('🔄 QR Pairing confirmed! Reconnecting cleanly in 2s (Restart Required)...');
             currentQR = null;
             cleanupCurrentSocket('Restart Required');
-            setTimeout(() => connectToWhatsApp(), 2000);
+            scheduleReconnect(2000);
           } else {
             reconnectAttempts++;
             const delay = Math.min(reconnectAttempts * 2000, 20000);
             console.log(`Reconnecting in ${delay / 1000}s (Attempt ${reconnectAttempts})...`);
             cleanupCurrentSocket('Auto Reconnect');
-            setTimeout(() => connectToWhatsApp(), delay);
+            scheduleReconnect(delay);
           }
         } else if (connection === 'open') {
           currentQR = null;
           connectionStatus = 'open';
           reconnectAttempts = 0;
+          lastDisconnectInfo = null;
           connectedAt = new Date();
           lastActivityAt = new Date();
           console.log('✅ WhatsApp Web connected safely with Official Chrome Fingerprint!');
@@ -1014,7 +1085,7 @@ async function connectToWhatsApp() {
 
   } catch (initErr) {
     console.error('Error in connectToWhatsApp:', initErr.message);
-    setTimeout(() => connectToWhatsApp(), 3000);
+    scheduleReconnect(3000);
   } finally {
     isConnecting = false;
   }
