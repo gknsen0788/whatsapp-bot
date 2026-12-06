@@ -22,7 +22,7 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('⚠️ [CRITICAL] Unhandled Rejection caught by global guard:', reason);
 });
 
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import qrcodeTerminal from 'qrcode-terminal';
 import QRCode from 'qrcode';
 import axios from 'axios';
@@ -101,6 +101,7 @@ let isConnecting = false;
 let reconnectTimer = null;
 let lastDisconnectInfo = null;
 let activeWaVersion = null;
+let lastKnownGoodWaVersion = [2, 3000, 1057625226];
 
 function scheduleReconnect(delayMs = 2000) {
   if (reconnectTimer) {
@@ -831,21 +832,35 @@ async function connectToWhatsApp() {
 
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
-    // Fetch latest WhatsApp Web protocol version so WhatsApp servers don't reject outdated bundled versions (HTTP 405)
-    let waVersion = undefined;
+    // Fetch latest WhatsApp Web protocol version directly from WhatsApp Web (fetchLatestWaWebVersion)
+    // Falls back to fetchLatestBaileysVersion only if isLatest===true, then lastKnownGoodWaVersion so we NEVER revert to outdated bundled 1043857760 (which causes HTTP 405)
+    let waVersion = lastKnownGoodWaVersion;
     try {
-      const latest = await Promise.race([
-        fetchLatestBaileysVersion(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Version fetch timeout')), 8000))
+      const latestWeb = await Promise.race([
+        fetchLatestWaWebVersion(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('WaWeb version fetch timeout')), 8000))
       ]);
-      if (latest?.version) {
-        waVersion = latest.version;
-        activeWaVersion = waVersion;
-        console.log(`ℹ️ Using WhatsApp Web version: ${waVersion.join('.')} (isLatest: ${latest.isLatest})`);
+      if (latestWeb?.isLatest && Array.isArray(latestWeb.version)) {
+        waVersion = latestWeb.version;
+        lastKnownGoodWaVersion = waVersion;
+        console.log(`ℹ️ Using live WhatsApp Web version: ${waVersion.join('.')} (isLatest: true)`);
+      } else {
+        const latestBaileys = await Promise.race([
+          fetchLatestBaileysVersion(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Baileys version fetch timeout')), 6000))
+        ]);
+        if (latestBaileys?.isLatest && Array.isArray(latestBaileys.version)) {
+          waVersion = latestBaileys.version;
+          lastKnownGoodWaVersion = waVersion;
+          console.log(`ℹ️ Using Baileys latest version: ${waVersion.join('.')} (isLatest: true)`);
+        } else {
+          console.warn(`⚠️ Live version fetch returned isLatest=false, using cached safe version: ${waVersion.join('.')}`);
+        }
       }
     } catch (verErr) {
-      console.warn('⚠️ Could not fetch latest WA Web version, using bundled default:', verErr.message);
+      console.warn(`⚠️ Could not fetch latest WA Web version (${verErr.message}), using cached safe version: ${waVersion.join('.')}`);
     }
+    activeWaVersion = waVersion;
 
     // Anti-Ban & Safe Connection Configuration with silent logger
     const sock = makeWASocket({
