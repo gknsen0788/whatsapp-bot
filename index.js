@@ -1005,11 +1005,54 @@ async function connectToWhatsApp() {
               const senderId = msg.key.participant || msg.key.remoteJid;
               const senderName = msg.pushName || (msg.key.fromMe ? 'Ev Sahibi / Siz' : senderId.split('@')[0]);
               
-              const messageObj = msg.message;
-              let text = messageObj?.conversation 
-                || messageObj?.extendedTextMessage?.text 
-                || messageObj?.imageMessage?.caption 
-                || '';
+              // Unwrap WhatsApp container wrappers (Disappearing/Ephemeral Messages, ViewOnce, DeviceSent, Edited, DocumentWithCaption)
+              const unwrapMessage = (rawMsg) => {
+                let cur = rawMsg;
+                for (let depth = 0; depth < 6 && cur; depth++) {
+                  if (cur.ephemeralMessage?.message) {
+                    cur = cur.ephemeralMessage.message;
+                  } else if (cur.viewOnceMessage?.message) {
+                    cur = cur.viewOnceMessage.message;
+                  } else if (cur.viewOnceMessageV2?.message) {
+                    cur = cur.viewOnceMessageV2.message;
+                  } else if (cur.viewOnceMessageV2Extension?.message) {
+                    cur = cur.viewOnceMessageV2Extension.message;
+                  } else if (cur.documentWithCaptionMessage?.message) {
+                    cur = cur.documentWithCaptionMessage.message;
+                  } else if (cur.deviceSentMessage?.message) {
+                    cur = cur.deviceSentMessage.message;
+                  } else if (cur.editedMessage?.message) {
+                    cur = cur.editedMessage.message;
+                  } else if (cur.protocolMessage?.editedMessage) {
+                    cur = cur.protocolMessage.editedMessage;
+                  } else {
+                    break;
+                  }
+                }
+                return cur;
+              };
+
+              const extractTextFromMsg = (obj) => {
+                if (!obj) return '';
+                const u = unwrapMessage(obj);
+                if (!u) return '';
+                if (u.conversation) return u.conversation;
+                if (u.extendedTextMessage?.text) return u.extendedTextMessage.text;
+                if (u.imageMessage?.caption) return u.imageMessage.caption;
+                if (u.videoMessage?.caption) return u.videoMessage.caption;
+                if (u.documentMessage?.caption) return u.documentMessage.caption;
+                if (u.buttonsResponseMessage?.selectedDisplayText) return u.buttonsResponseMessage.selectedDisplayText;
+                if (u.listResponseMessage?.title) return u.listResponseMessage.title;
+                if (u.groupInviteMessage) {
+                  const inv = u.groupInviteMessage;
+                  const link = inv.inviteCode ? `https://chat.whatsapp.com/${inv.inviteCode}` : '';
+                  return [inv.caption || '', inv.groupName ? `Grup: ${inv.groupName}` : '', link].filter(Boolean).join('\n');
+                }
+                return '';
+              };
+
+              const messageObj = unwrapMessage(msg.message);
+              let text = extractTextFromMsg(messageObj);
 
               // Detect WhatsApp System Stub message for group name change (stubType 21)
               let isStubRename = false;
@@ -1023,18 +1066,18 @@ async function connectToWhatsApp() {
                 text = `WhatsApp grup adı "${stubSubject}" olarak güncellendi.`;
               }
 
-              const contextInfo = messageObj?.extendedTextMessage?.contextInfo 
+              const contextInfo = messageObj?.extendedTextMessage?.contextInfo
                 || messageObj?.imageMessage?.contextInfo
-                || messageObj?.ephemeralMessage?.message?.extendedTextMessage?.contextInfo
-                || messageObj?.ephemeralMessage?.message?.conversation?.contextInfo;
+                || messageObj?.videoMessage?.contextInfo
+                || messageObj?.documentMessage?.contextInfo
+                || messageObj?.conversation?.contextInfo
+                || msg.message?.ephemeralMessage?.message?.extendedTextMessage?.contextInfo
+                || msg.message?.ephemeralMessage?.message?.imageMessage?.contextInfo;
 
               const quotedStanzaId = contextInfo?.stanzaId || null;
-              const quotedObj = contextInfo?.quotedMessage;
+              const quotedObj = unwrapMessage(contextInfo?.quotedMessage);
               
-              let quotedText = quotedObj?.conversation 
-                || quotedObj?.extendedTextMessage?.text 
-                || quotedObj?.imageMessage?.caption 
-                || '';
+              let quotedText = extractTextFromMsg(quotedObj);
 
               if (text.trim()) {
                 console.log(`\n📩 Incoming Group Message from [${senderName}]: "${text}"`);
